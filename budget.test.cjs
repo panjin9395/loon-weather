@@ -18,13 +18,17 @@ test('base schedule has exactly 24 independent slots and three fixed summaries',
  assert.equal((await base(s,'07:30')).requests.length,0);
  assert.equal((await base(s,'22:30')).requests.length,0);
 });
-test('manual attempts share estimated daily budget, reserve all future base slots and never claim a formal slot',async()=>{
+test('manual preview has independent daily allowance of 10 and never squeezes formal slots',async()=>{
  const s=settings(),original=s.caiyun;
- for(let i=0;i<3;i++){const r=await weather(s,fixture(),false,{now:at('06:00')});assert.equal(r.requests.length,1);assert.match(r.text,/本地估算/);}
- assert.equal((await weather(s,fixture(),false,{now:at('06:00')})).requests.length,0);
+ for(let i=0;i<10;i++){const r=await weather(s,fixture(),false,{now:at('06:00')});assert.equal(r.requests.length,1);assert.match(r.text,/手动预览\d+\/10/);}
+ const blocked=await weather(s,fixture(),false,{now:at('06:00')});
+ assert.equal(blocked.requests.length,0);
+ assert.match(blocked.text,/手动预览今日本地估算额度已用完（每日10次）/);
+ assert.match(blocked.text,/正式定时检查不受影响，明天自动恢复/);
  assert.equal(s.caiyun,original);assert.equal(Object.keys(ledger(s).day.slots).length,0);
+ assert.equal(ledger(s).day.used,0);assert.equal(ledger(s).day.extra,0);assert.equal(ledger(s).day.preview,10);
  for(const t of slots)assert.equal((await base(s,t)).requests.length,1);
- assert.equal(ledger(s).day.used,27);assert.equal(ledger(s).attempts,27);
+ assert.equal(ledger(s).day.used,24);assert.equal(ledger(s).attempts,34);
 });
 function quota(s,q){const c=JSON.parse(s.caiyun);c.quota=q;s.caiyun=JSON.stringify(c);return s;}
 test('configured remaining/expiry rolls daily cap, zero and expired stop, invalid config fails closed',async()=>{
@@ -57,7 +61,7 @@ test('extra trigger is quiet without valid recent hazard, bounded with hazard an
 test('failed base attempts are counted once, persist slot and silent failures never notify',async()=>{
  const s=settings();let r=await base(s,'08:00',fixture(),'PRIVATE_TOKEN_COORD');assert.equal(r.requests.length,1);assert.equal(r.notices.length,0);
  r=await base(s,'08:00');assert.equal(r.requests.length,0);assert.equal(ledger(s).day.used,1);
- await weather(s,fixture(),'PRIVATE_TOKEN_COORD',{now:at('08:31')});assert.equal(ledger(s).day.used,2);
+ await weather(s,fixture(),'PRIVATE_TOKEN_COORD',{now:at('08:31')});assert.equal(ledger(s).day.used,1);assert.equal(ledger(s).day.preview,1);
  r=await weather(s,fixture(),false,{now:at('07:30'),argument:'scene=morning'});assert.equal(r.requests.length,1);
  assert.equal((await base(s,'07:30')).requests.length,0);
 });
@@ -87,13 +91,18 @@ test('four scene slots fire at most once including updated noon warning; preview
  await weather(s,b,false,{now:at('07:29'),argument:'scene=noon&preview=1'});
  assert.equal(JSON.parse(s.caiyun).scene_alerts_v1,undefined);
  for(const t of ['07:30','12:00','17:00','20:00']){b.result.alert.content[0].pubtimestamp=at(t)/1000;assert.equal((await base(s,t,b)).notices.length,1);assert.equal((await base(s,t,b)).requests.length,0);}
- assert.equal(ledger(s).day.used,5);
+ assert.equal(ledger(s).day.used,4);assert.equal(ledger(s).day.preview,1);
 });
 test('manual exhausted cap never starves scenes, missing config does not annual reset',async()=>{
  const s=settings();s.caiyun_budget_v1=JSON.stringify({attempts:9999,day:{date:'2025-10-18',used:27,extra:3,slots:{}}});
  assert.equal((await base(s,'07:30')).requests.length,1);assert.equal(ledger(s).attempts,10000);
  s.caiyun_budget_v1=JSON.stringify({...ledger(s),day:{date:'2026-10-18',used:27,extra:3,slots:{}}});
- assert.equal((await base(s,'17:00')).requests.length,0);assert.equal((await weather(s,fixture())).requests.length,0);
+ assert.equal((await base(s,'17:00')).requests.length,0);assert.equal((await weather(s,fixture())).requests.length,1);assert.equal(ledger(s).day.preview,1);
 });
-test('release version is present in script and plugin',()=>{const v=fs.readFileSync('VERSION','utf8').trim();assert.equal(v,'2026.10-frontier.3');assert.ok(fs.readFileSync('caiyun-weather-v2.js','utf8').includes(v));assert.ok(fs.readFileSync('CaiyunWeather.plugin','utf8').includes(v));});
+test('release version is present in script and plugin',()=>{const v=fs.readFileSync('VERSION','utf8').trim();assert.equal(v,'2026.10-frontier.4');assert.ok(fs.readFileSync('caiyun-weather-v2.js','utf8').includes(v));assert.ok(fs.readFileSync('CaiyunWeather.plugin','utf8').includes(v));});
+test('preview still works after formal budget is exhausted when no quota configured',async()=>{
+ const s=settings();s.caiyun_budget_v1=JSON.stringify({attempts:27,day:{date:'2026-10-18',used:27,extra:3,preview:0,slots:{}}});
+ const r=await weather(s,fixture(),false,{now:at('21:00')});
+ assert.equal(r.requests.length,1);assert.equal(ledger(s).day.used,27);assert.equal(ledger(s).day.preview,1);
+});
 module.exports={at,slots,base,ledger};

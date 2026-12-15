@@ -1,4 +1,4 @@
-// Release 2026.10-frontier.3. Based on Peng-YM caiyun.js; author credit retained.
+// Release 2026.10-frontier.4. Based on Peng-YM caiyun.js; author credit retained.
 /**
 彩云天气（Loon 版）：全天检查，少打扰
 原作者：Peng-YM
@@ -10,6 +10,7 @@
 √ 固定 07:30 / 12:00 / 17:00 三次通勤摘要，其余时段仅异常提醒
 √ 可信观测/预报温变、预报转雨雪、官方预警（独立去重）
 √ 分钟级降雨状态变化提醒（需彩云 minutely 权限；无权限自动降级为小时级降雨提醒）
+√ 预警状态如实区分可用/当前无预警/未返回/缺权限/上游异常；手动预览独立每日10次本地额度
 √ 本地预算/额度估算与低噪失败提示；Token 仅存本机 BoxJS
 
 配置：通过 CaiyunWeather.plugin 安装（cron、MITM 均在插件内定义），
@@ -141,7 +142,7 @@ function budgetState() {
   let state;
   try { state = JSON.parse($.read('#caiyun_budget_v1') || '{}'); } catch (_) { state = {}; }
   const date = shanghaiDate(Date.now());
-  if (!state.day || state.day.date !== date) state.day = {date, used:0, extra:0, slots:{}};
+  if (!state.day || state.day.date !== date) state.day = {date, used:0, extra:0, preview:0, slots:{}};
   return state;
 }
 function saveBudget(state) {
@@ -379,22 +380,36 @@ function reserveAttempt() {
   const futureScenes = Object.keys(c.scenes).filter(t => t >= c.time && !state.day.slots[t]);
   const reserved = baseSlots().filter(t => t >= c.time && !state.day.slots[t]).length;
   const priority = !!slot && !!c.scenes[slot];
-  const allowed = limit.remaining > 0 && state.day.used < limit.cap &&
-    (!formal || state.day.used-state.day.extra < 24) &&
-    (priority || formal && limit.cap - state.day.used > futureScenes.length ||
-      !formal && state.day.extra < 3 && limit.cap - state.day.used > reserved);
+  // Manual preview has its own daily allowance (10) and never consumes the
+  // formal 24 base slots or the 3 shared extra slots; it still counts as a
+  // real API attempt and must leave room for today's remaining formal slots
+  // when a quota cap is configured.
+  const previewUsed = state.day.preview || 0;
+  const quotaConfigured = $.read('quota') !== undefined && $.read('quota') !== null;
+  const allowed = c.preview
+    ? previewUsed < 10 && (!quotaConfigured || limit.remaining > reserved && limit.cap - state.day.used > reserved)
+    : limit.remaining > 0 && state.day.used < limit.cap &&
+      (!formal || state.day.used-state.day.extra < 24) &&
+      (priority || formal && limit.cap - state.day.used > futureScenes.length ||
+        !formal && state.day.extra < 3 && limit.cap - state.day.used > reserved);
   if (!allowed) {
-    recordFailure('本地预算不足');
-    if (c.preview) $.notify('[彩云天气 时间核验版]', '本地估算预算不足', '未请求天气；保留正式场景额度。本地估算不等于平台实际计费。');
+    if (c.preview) $.notify('[彩云天气 时间核验版]', '本地估算预算不足',
+      previewUsed >= 10
+        ? '手动预览今日本地估算额度已用完（每日10次），未请求天气；正式定时检查不受影响，明天自动恢复。本地估算不等于平台实际计费。'
+        : '为保留今日正式定时检查的本地估算额度，本次手动预览未请求天气；正式检查不受影响，明天自动恢复。本地估算不等于平台实际计费。');
+    else recordFailure('本地预算不足');
     return false;
   }
   if (slot) state.day.slots[slot] = true;
   if (c.mode === 'extra') { state.day.extraSlots=state.day.extraSlots || {}; state.day.extraSlots[c.time]=true; }
-  if (!formal) state.day.extra++;
-  state.day.used++;
+  if (c.preview) state.day.preview = previewUsed + 1;
+  else {
+    if (!formal) state.day.extra++;
+    state.day.used++;
+  }
   state.attempts = (state.attempts || 0) + 1;
   if (!saveBudget(state)) return false;
-  $.budgetText = `本地估算：今日尝试${state.day.used}/${limit.cap}，机动${state.day.extra}/3；非平台计费次数`;
+  $.budgetText = `本地估算：今日正式尝试${state.day.used}/${limit.cap}，机动${state.day.extra}/3，手动预览${state.day.preview || 0}/10；非平台计费次数`;
   return true;
 }
 
@@ -473,7 +488,7 @@ async function query() {
   $.weather = weather;
   if (!weather.result.realtime.status || weather.result.realtime.status === 'ok') $.write(JSON.stringify({streak:0}),'#caiyun_health_v1');
   // Partial responses retain existing capability diagnostics; do not add a second card.
-  $.alertUnavailable = !weather.result.alert || !Array.isArray(weather.result.alert.content);
+  $.alertUnavailable = !['available','none'].includes(alertState(weather, Date.now()).kind);
 
   // Optional reverse geocoding; never block weather or reuse a stale street.
   let address = {city:"当前位置", district:"", street:""};
@@ -515,7 +530,30 @@ function safeOfficialText(value, limit) {
   if (!/[\u3400-\u9fff]/.test(text)) return '';
   return Array.from(text).slice(0,limit).join('') + (Array.from(text).length > limit ? '…' : '');
 }
-function warningSummary(warnings, preview) {
+// Alert block semantics per official v2.6 docs: alert=true plus an
+// alert-enabled token returns result.alert; no alerts is
+// {status:'ok',content:[],adcodes:[...]}, upstream failure is content:[]
+// with adcodes:null, and a token without alert permission gets no alert
+// block at all. Absent therefore means "not returned / permission not
+// enabled", never "no alerts" and never proven denied.
+function alertState(weather, now) {
+  const block = weather && weather.result ? weather.result.alert : undefined;
+  const denied = x => x && ['denied', 'permission_denied', 'forbidden'].includes(x.status);
+  if (denied(weather) || denied(block)) return {kind:'denied', label:'缺权限（未知）', body:'⚠️ 预警缺权限，不能判断是否有预警。'};
+  if (!block) return {kind:'absent', label:'未返回（未知；Token未开通预警权限时接口不返回该字段，请在彩云控制台确认预警权限已开通）',
+    body:'⚠️ 预警数据未返回（Token可能未开通预警权限），不能判断是否有预警。'};
+  if (block.status !== 'ok' || !Array.isArray(block.content))
+    return {kind:'malformed', label:'结构异常（未知）', body:'⚠️ 预警数据结构异常，不能判断是否有预警。'};
+  if (block.content.length === 0 && block.adcodes === null)
+    return {kind:'upstream', label:'上游异常（未知；content为空且adcodes为null）', body:'⚠️ 预警上游异常，不能判断是否有预警。'};
+  if (block.content.length === 0)
+    return {kind:'none', label:'可用（当前无预警；本次API，不保证当地无预警）', body:'预警可用，当前无预警（本次API）'};
+  const warnings = activeWarnings(now, weather);
+  if (!warnings || !warnings.length)
+    return {kind:'malformed', label:'结构异常（未知；记录未通过有效性校验）', body:'⚠️ 预警记录未通过有效性校验，不能判断是否有预警。'};
+  return {kind:'available', label:'可用', body:''};
+}
+function warningSummary(warnings, preview, alertInfo) {
   const seen = $.read('scene_alerts_v1') || [];
   const fresh = (warnings || []).filter(a => !seen.includes(JSON.stringify([a.alertId,a.code,a.pubtimestamp,a.update_time || a.updated || ''])));
   if (!preview && fresh.length) {
@@ -535,8 +573,9 @@ function warningSummary(warnings, preview) {
   });
   if (warnings && warnings.length > 3) labels.push('另有' + (warnings.length - 3) + '条预警未展开');
   if (warnings && warnings.length) labels.push('v2边界附近可能含邻区，请核对发布地区。');
-  return {fresh, text:warnings === null ? '⚠️ 预警不可用，不能判断是否有预警。' :
-    warnings.length ? (fresh.length ? '⚠️ 新增/更新官方预警：' : '⚠️ 持续预警：') + labels.join('；') : '本次未返回有效预警'};
+  return {fresh, text:warnings === null ? (alertInfo && alertInfo.body) || '⚠️ 预警不可用，不能判断是否有预警。' :
+    warnings.length ? (fresh.length ? '⚠️ 新增/更新官方预警：' : '⚠️ 持续预警：') + labels.join('；') :
+    alertInfo && alertInfo.kind === 'none' ? alertInfo.body : '本次未返回有效预警'};
 }
 
 function weatherTimes(weather, queriedAt, generatedAt) {
@@ -629,12 +668,7 @@ function capabilitySummary(weather, now) {
     typeof x[key] === 'string' && /T.*(?:Z|[+-]\d{2}:?\d{2})$/.test(x[key]) && Number.isFinite(Date.parse(x[key])) && valid(x));
   const temperature = b => dated(b.temperature, 'datetime', x => Number.isFinite(x.value));
   const daily = b => dated(b.temperature, 'date', x => Number.isFinite(x.min) && Number.isFinite(x.max) && x.min <= x.max);
-  let alert = state(result.alert, b => Array.isArray(b.content) && !(b.content.length === 0 && b.adcodes === null));
-  if (alert === '可用') {
-    const warnings = activeWarnings(now, weather);
-    if (result.alert.content.length === 0) alert = '当前无有效预警（本次API，不保证当地无预警）';
-    else if (!warnings.length) alert = '结构异常（未知；记录未通过有效性校验）';
-  }
+  const alert = alertState(weather, now).label;
   // Minutely is enterprise-gated: an absent block means not entitled, not a
   // malformed response. Only a present-but-invalid array is structural.
   const minutelyBlock = result.minutely;
@@ -706,7 +740,8 @@ function sceneWeather(scene, manual = false, changed = false, silent = false) {
   silent = silent || !preview && (scene === 'night' || ($.read('scenes') || {})[scene] === false);
   const server = Number($.weather.server_time) * 1000;
   const stale = Number.isFinite(server) && server > 0 && (now - server > 3600000 || server - now > 300000);
-  const warnings = stale ? null : activeWarnings(now), alert = warningSummary(warnings, preview);
+  const warnings = stale ? null : activeWarnings(now);
+  const alert = warningSummary(warnings, preview, stale ? null : alertState($.weather, now));
   const footer = preview ? weatherTimes($.weather, $.queriedAt, now) : notificationFooter($.weather, $.queriedAt, now);
   if (silent && !preview) {
     if (alert.fresh.length || changed) $.notify('⚠️通勤天气提醒', alert.fresh.length ? '官方预警更新 · 留意通勤安全' : ($.changeText || '').includes('分钟级降雨提醒') ? '分钟级降雨提醒 · 非实时监测' : ($.changeText || '').includes('小时级降雨提醒') ? '小时级降雨提醒 · 非实时监测' : ($.changeText || '').includes('预报变天提醒') ? '预报变天提醒 · 非实时监测' : '可信天气明显变化 · 通勤参考', `${alert.text}\n${changed ? $.changeText + '\n生活建议，非官方预警。\n' : ''}\n${footer}`);
@@ -737,8 +772,22 @@ function sceneWeather(scene, manual = false, changed = false, silent = false) {
   if (scene === 'morning' || scene === 'evening' || scene === 'noon') {
     const change = temperatures.length > 1 ? `未来3小时：${displayTemperature(temperatures[0].value)} → ${displayTemperature(temperatures[temperatures.length-1].value)}°C（${trend}；已提供时段）` : '未来3小时温度趋势不可用（缺数据或权限）';
     const details = !stale ? commuteDetails($.weather, p !== null && p >= (rainThreshold > 0 && rainThreshold <= 100 ? rainThreshold : 40)) : '';
-    const minuteLine = !stale ? minutelySummary($.weather, now) || hourlyRainSummary($.weather, now) : '';
-    body = `${scene === 'morning' ? range + '\n' : ''}${change}\n${rain}${minuteLine ? '\n' + minuteLine : ''}\n${trend === '降温' ? '降温，酌情添衣' : temperatures.length > 1 ? '按体感调整衣着' : '温度趋势不足，无法据此判断添衣'}${details ? '\n' + details : ''}\n\n${hourlyText}`;
+    // One rain line only: when minutely is unavailable the hourly estimate
+    // merges into the probability line instead of repeating it.
+    let rainLine = rain, minuteLine = '';
+    if (!stale) {
+      minuteLine = minutelySummary($.weather, now);
+      if (!minuteLine) {
+        const hourlyRain = hourlyRainState($.weather, now);
+        if (hourlyRain && p !== null) {
+          const wetAt = hourlyRain.kind === 'wet'
+            ? '，' + new Date(hourlyRain.firstWetAt + 28800000).toISOString().slice(11,16) + '起有' + (hourlyRain.wetKind === 'snow' ? '降雪' : '降雨') + '风险' : '';
+          rainLine = `未来3小时最高降雨概率：${p}%；${advice}${wetAt}（逐小时预报估计；分钟级不可用）`;
+        } else if (hourlyRain) rainLine = hourlyRainSummary($.weather, now);
+      }
+    }
+    const keypoint = !stale ? safeOfficialText(result.forecast_keypoint, 60) : '';
+    body = `${keypoint ? keypoint + '\n' : ''}${scene === 'morning' ? range + '\n' : ''}${change}\n${rainLine}${minuteLine ? '\n' + minuteLine : ''}\n${trend === '降温' ? '降温，酌情添衣' : temperatures.length > 1 ? '按体感调整衣着' : '温度趋势不足，无法据此判断添衣'}${details ? '\n' + details : ''}\n\n${hourlyText}`;
     body += '\n' + comfortSummary($.weather);
   }
   if (scene === 'night') {

@@ -10,7 +10,7 @@ test('one manual preview includes private capability summary and empty-ok means 
  b.result.alert={status:'ok',content:[]};b.private='PRIVATE_RESPONSE https://private.invalid/SECRET/11.123,22.456';
  const s=settings(),old=s.caiyun,r=await weather(s,b,false,{argument:'scene=noon&preview=1'});
  assert.match(r.text,/能力摘要/);for(const label of ['实况','逐小时','逐日'])assert.match(r.text,new RegExp(label+'：可用'));
- assert.match(r.text,/预警：当前无有效预警/);assert.equal(s.caiyun,old);assert.equal(r.requests.length,1);
+ assert.match(r.text,/预警：可用（当前无预警/);assert.match(r.text,/预警可用，当前无预警/);assert.equal(s.caiyun,old);assert.equal(r.requests.length,1);
  assert.doesNotMatch(r.text+r.logs.join(''),/PRIVATE_RESPONSE|https:\/\/|SECRET|11\.123|22\.456|fixture-not-a-real-token/);
  assert.doesNotMatch(r.text,/不能判断是否有预警/);
 });
@@ -39,4 +39,17 @@ test('manual diagnostic survives missing realtime with valid nonempty alert bloc
 test('official empty alert with null adcodes is unknown, not no valid alerts',async()=>{
  const b=fixture();b.result.alert={status:'ok',content:[],adcodes:null};
  const r=await preview(b);assert.match(r.text,/不能判断是否有预警/);assert.doesNotMatch(r.text,/有效预警记录为空|当前无有效预警/);
+});
+test('absent alert block means not returned, distinct from denied and upstream failure',async()=>{
+ const b=fixture();delete b.result.alert;
+ let r=await preview(b);
+ assert.match(r.text,/预警：未返回（未知；Token未开通预警权限/);
+ assert.match(r.text,/预警数据未返回（Token可能未开通预警权限），不能判断是否有预警/);
+ assert.doesNotMatch(r.text,/预警：缺权限|当前无预警/);
+ const c=fixture();c.result.alert={status:'ok',content:[],adcodes:null};
+ r=await preview(c);
+ assert.match(r.text,/预警：上游异常（未知/);assert.match(r.text,/预警上游异常，不能判断是否有预警/);
+ const d=fixture();d.result.alert={status:'ok',content:[],adcodes:[{adcode:530100,name:'昆明市'}]};
+ r=await preview(d);
+ assert.match(r.text,/预警：可用（当前无预警/);assert.doesNotMatch(r.text,/不能判断是否有预警/);
 });

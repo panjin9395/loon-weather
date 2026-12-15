@@ -54,3 +54,11 @@ test('unrecognized warning code uses a fixed safe fallback instead of raw upstre
  assert.match(r.notices[0][2],/^⚠️.*官方气象预警（类型\/等级未识别）/);assert.doesNotMatch(r.text,/undefined|PRIVATE|https:/);
 });
 module.exports={sample,render};
+test('forecast_keypoint leads fixed summary when present and Chinese; absent or unsafe stays hidden',async()=>{
+ let r=await render('evening','17:00',b=>{b.result.forecast_keypoint='未来两小时无雨，傍晚转多云';});
+ assert.match(r.notices[0][2],/^未来两小时无雨，傍晚转多云\n未来3小时/);
+ r=await render('evening','17:00',b=>{delete b.result.forecast_keypoint;});
+ assert.match(r.notices[0][2],/^未来3小时/);
+ r=await render('evening','17:00',b=>{b.result.forecast_keypoint='https://evil.invalid/SECRET';});
+ assert.doesNotMatch(r.text,/evil|SECRET/);assert.match(r.notices[0][2],/^未来3小时/);
+});
