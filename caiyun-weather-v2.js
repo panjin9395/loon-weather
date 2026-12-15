@@ -1,4 +1,4 @@
-// Release 2026.10-frontier.4. Based on Peng-YM caiyun.js; author credit retained.
+// Release 2026.10-frontier.5. Based on Peng-YM caiyun.js; author credit retained.
 /**
 彩云天气（Loon 版）：全天检查，少打扰
 原作者：Peng-YM
@@ -11,7 +11,7 @@
 √ 可信观测/预报温变、预报转雨雪、官方预警（独立去重）
 √ 分钟级降雨状态变化提醒（需彩云 minutely 权限；无权限自动降级为小时级降雨提醒）
 √ 预警状态如实区分可用/当前无预警/未返回/缺权限/上游异常；手动预览独立每日10次本地额度
-√ 本地预算/额度估算与低噪失败提示；Token 仅存本机 BoxJS
+√ 本地预算/额度估算与低噪失败提示；失败通知带安全类别（HTTP状态/接口status/网络/解析/位置），网络类自动重试一次；Token 仅存本机 BoxJS
 
 配置：通过 CaiyunWeather.plugin 安装（cron、MITM 均在插件内定义），
 在 BoxJS 中填写彩云个人令牌（不是链接）。详细说明见 README.md。
@@ -73,7 +73,7 @@ if (typeof $request !== "undefined") {
       $.notify(
         "[彩云天气]",
         "❌ 未找到定位",
-        "🤖 您可能没有正确设置MITM，请检查重写是否成功。"
+        "失败类别：位置缺失（未保存定位）。🤖 您可能没有正确设置MITM，请检查重写是否成功，或打开苹果天气触发定位。"
       );
     } else {
       await scheduler();
@@ -85,8 +85,9 @@ if (typeof $request !== "undefined") {
       if (typeof $argument === 'string' && /(?:^|&)scene=noon(?:&|$)/.test($argument) && !/(?:^|&)preview=1(?:&|$)/.test($argument)) return;
       const arg = typeof $argument === 'string' ? $argument : '';
       const manual = /(?:^|&)preview=1(?:&|$)/.test(arg) || !/(?:^|&)scene=(morning|noon|evening|night)(?:&|$)/.test(arg);
-      if (manual && $.diagnosticWeather) {
-        $.notify('[彩云天气 时间核验版]', '手动能力诊断（天气查询失败）', capabilitySummary($.diagnosticWeather, Date.now()) + '\n本次未使用旧天气；未展示原始接口错误。');
+      if (manual && !(err instanceof ERR.TokenError)) {
+        const cap = $.diagnosticWeather ? capabilitySummary($.diagnosticWeather, Date.now()) + '\n' : '';
+        $.notify('[彩云天气 时间核验版]', '手动诊断（天气查询失败）', cap + failureDetail(true) + '\n本次未使用旧天气；不展示Token、完整URL或经纬度。');
         return;
       }
       if (err instanceof ERR.TokenError)
@@ -98,7 +99,7 @@ if (typeof $request !== "undefined") {
             "open-url": "https://platform.caiyunapp.com/",
           }
         );
-      else $.notify("[彩云天气]", "❌ 天气查询失败", "请检查网络、令牌权限或已保存经纬度。本次未使用旧天气；位置设置仍保留。为保护隐私，不展示原始接口错误。");
+      else $.notify("[彩云天气]", "❌ 天气查询失败", failureDetail(false) + "。本次未使用旧天气；位置设置仍保留。手动测试可看详细诊断。");
     })
     .finally(() => $.done());
 }
@@ -124,12 +125,74 @@ function recordFailure(kind) {
   }
   $.write(JSON.stringify(state),'#caiyun_health_v1');
 }
-function classifyFailure(code, body) {
-  const error=body && typeof body.error==='string' ? body.error.trim().toLowerCase() : '';
-  if (error==='token is invalid' || error==='token disabled') return '认证失败';
-  if (code===401 || code===403) return '权限/访问限制未知';
-  if (code===429) return /quota|credit|balance|额度/.test(error) ? '额度不足' : '额度/限流未知';
-  return '响应/权限未知';
+// Safe failure diagnosis: fixed categories plus whitelisted codes only.
+// Never carries the token, request URL, coordinates or raw upstream text.
+function setFailure(kind, label, retryable, extra) {
+  $.failure = Object.assign({kind, label, retryable: !!retryable}, extra || {});
+  $.failureKind = label;
+  const e = new Error('WEATHER_FAILURE');
+  e.weatherFailure = true;
+  return e;
+}
+function safeCode(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(value) ? value : '';
+}
+function classifyHttpFailure(code, body) {
+  const error = body && typeof body.error === 'string' ? body.error.trim().toLowerCase() : '';
+  const apiStatus = safeCode(body && body.status);
+  const errorCode = safeCode(body && (body.error_code !== undefined ? body.error_code : body.code));
+  const extra = {http: Number.isFinite(code) ? code : undefined, apiStatus, errorCode};
+  if (error === 'token is invalid' || error === 'token disabled')
+    return setFailure('auth', '认证失败（Token无效或已停用）', false, extra);
+  if (code === 401 || code === 403)
+    return setFailure('permission', `权限/访问被拒（HTTP ${code}）`, false, extra);
+  if (code === 429)
+    return setFailure('quota', /quota|credit|balance|额度/.test(error) ? '额度不足（HTTP 429）' : '额度/限流（HTTP 429）', false, extra);
+  if (code >= 500 && code <= 599)
+    return setFailure('server', `彩云服务异常（HTTP ${code}）`, true, extra);
+  if (code !== 200)
+    return setFailure('http', `接口HTTP错误（HTTP ${code}）`, false, extra);
+  if (!body || body.status !== 'ok') {
+    if (['denied', 'permission_denied', 'forbidden'].includes(apiStatus))
+      return setFailure('permission', `权限不足（接口status=${apiStatus}）`, false, extra);
+    return setFailure('api_status', `接口状态异常${apiStatus ? `（status=${apiStatus}）` : ''}`, false, extra);
+  }
+  return setFailure('missing_realtime', '响应缺少实况数据', false, extra);
+}
+function classifyNetworkError(err) {
+  // Keyword match only; the raw error (may embed the URL) is never shown.
+  const text = String((err && err.message) || err || '').toLowerCase();
+  if (/timeout|timed out|超时/.test(text)) return setFailure('network_timeout', '网络超时', true);
+  if (/dns|getaddrinfo|name resolution|域名解析/.test(text)) return setFailure('network_dns', '网络DNS解析失败', true);
+  return setFailure('network_connection', '网络连接失败', true);
+}
+function failureDetail(manual) {
+  const f = $.failure;
+  if (!f) return '失败类别：未知';
+  if (!manual) return '失败类别：' + f.label + ($.retried ? '（已自动重试1次）' : '');
+  const lines = ['失败类别：' + f.label];
+  if (f.http !== undefined) lines.push('HTTP状态码：' + f.http);
+  if (f.apiStatus) lines.push('接口status：' + f.apiStatus);
+  if (f.errorCode) lines.push('接口error_code：' + f.errorCode);
+  lines.push($.retried ? '已自动重试1次仍失败（重试计入本地预算尝试）。'
+    : f.retryable ? '本次未重试。' : '该类别不自动重试。');
+  const advice = {
+    network_timeout: '排查：检查Loon代理/直连规则是否放行api.caiyunapp.com，或换网络再试。',
+    network_dns: '排查：检查DNS与Loon分流规则，或换网络再试。',
+    network_connection: '排查：检查Loon代理/直连规则是否放行api.caiyunapp.com，或换网络再试。',
+    server: '排查：彩云服务侧异常，稍后再试。',
+    auth: '排查：在彩云控制台确认Token有效，并核对BoxJS里填写的Token。',
+    permission: '排查：在彩云控制台确认套餐与该Token的接口/预警权限已开通。',
+    quota: '排查：在彩云控制台查看剩余调用量与QPS限制。',
+    http: '排查：接口返回非200，核对套餐权益后稍后再试。',
+    api_status: '排查：接口未返回ok，结合status/error_code在彩云控制台核对套餐与权限。',
+    parse: '排查：接口返回非JSON，可能被代理/网关拦截，检查Loon分流与MITM设置。',
+    missing_realtime: '排查：响应无实况数据，核对套餐权益或稍后再试。',
+    location: '排查：重新打开苹果天气触发定位，或检查已保存位置。',
+  }[f.kind];
+  if (advice) lines.push(advice);
+  return lines.join('\n');
 }
 function backgroundQuiet() {
   const a=typeof $argument === 'string' ? $argument : '';
@@ -413,6 +476,18 @@ function reserveAttempt() {
   return true;
 }
 
+// A network retry is a real API attempt: count it in the local budget
+// (preview allowance for manual runs, formal used otherwise) without
+// re-running slot reservation.
+function countRetryAttempt() {
+  const state = budgetState(), c = $.runContext || {};
+  if (c.preview) state.day.preview = (state.day.preview || 0) + 1;
+  else state.day.used++;
+  state.attempts = (state.attempts || 0) + 1;
+  saveBudget(state);
+  $.budgetText = `本地估算：今日正式尝试${state.day.used}/${quotaLimit(state).cap}，机动${state.day.extra}/3，手动预览${state.day.preview || 0}/10；非平台计费次数`;
+}
+
 async function scheduler() {
   const now = new Date();
   $.log(
@@ -446,11 +521,11 @@ async function query() {
   // Privacy: do not print coordinates.
   const isNumeric = input => (typeof input === 'number' || typeof input === 'string' && input.trim() !== '') && Number.isFinite(Number(input));
   if (!isNumeric(location.latitude) || !isNumeric(location.longitude)) {
-    throw new Error("❌ 经纬度设置错误！");
+    throw setFailure('location', '位置缺失或经纬度无效', false);
   }
 
   if (Math.abs(Number(location.latitude)) > 90 || Math.abs(Number(location.longitude)) > 180) {
-    throw new Error("❌ 经纬度设置错误，请重新获取有效定位。");
+    throw setFailure('location', '已保存经纬度超出有效范围', false);
   }
   if (!reserveAttempt()) return false;
   // query API
@@ -461,30 +536,46 @@ async function query() {
   $.queriedAt = Date.now();
   $.log("Query weather...");
 
-  const weather = await $.http.get({
+  const fetchOnce = () => $.http.get({
     url,
+    timeout: 12000,
     headers: {
       "Cache-Control": "no-cache, no-store",
       "Pragma": "no-cache",
       "User-Agent": "ColorfulCloudsPro/5.0.10 (iPhone; iOS 14.0; Scale/3.00)",
     },
-  })
-    .then((resp) => {
-      let body;
-      try { body=JSON.parse(resp.body); } catch (_) {
-        $.failureKind=classifyFailure(resp.statusCode, null);
-        throw new Error('WEATHER_RESPONSE_UNAVAILABLE');
+  }).then((resp) => {
+    let body;
+    try { body = JSON.parse(resp.body); } catch (_) {
+      if (resp.statusCode >= 500 && resp.statusCode <= 599) throw classifyHttpFailure(resp.statusCode, null);
+      throw setFailure('parse', `响应解析失败（非JSON，HTTP ${resp.statusCode}）`, false,
+        {http: Number.isFinite(resp.statusCode) ? resp.statusCode : undefined});
+    }
+    $.diagnosticWeather = body && typeof body === 'object' ? body : {};
+    if (resp.statusCode !== 200 || !body || body.status !== "ok" || !body.result || !body.result.realtime) {
+      throw classifyHttpFailure(resp.statusCode, body);
+    }
+    return body;
+  }).catch((err) => {
+    if (err && err.weatherFailure) throw err;
+    throw classifyNetworkError(err);
+  });
+
+  // Network-class failures (timeout / connection / 5xx) retry once after a
+  // short pause; 4xx permission/quota and parse failures never retry.
+  let weather;
+  for (let attempt = 0; ; attempt++) {
+    try { weather = await fetchOnce(); break; }
+    catch (err) {
+      if (attempt === 0 && $.failure && $.failure.retryable) {
+        $.retried = true;
+        countRetryAttempt();
+        await $.wait(800);
+        continue;
       }
-      $.diagnosticWeather = body && typeof body === 'object' ? body : {};
-      if (resp.statusCode !== 200 || !body || body.status !== "ok" || !body.result || !body.result.realtime) {
-        $.failureKind=classifyFailure(resp.statusCode,body);
-        throw new Error("彩云接口未返回可用实时天气，请检查Token权限与接口响应");
-      }
-      return body;
-    })
-    .catch((err) => {
       throw err;
-    });
+    }
+  }
   $.weather = weather;
   if (!weather.result.realtime.status || weather.result.realtime.status === 'ok') $.write(JSON.stringify({streak:0}),'#caiyun_health_v1');
   // Partial responses retain existing capability diagnostics; do not add a second card.
