@@ -1,4 +1,4 @@
-// Release 2026.10-frontier.5. Based on Peng-YM caiyun.js; author credit retained.
+// Release 2026.10-frontier.6. Based on Peng-YM caiyun.js; author credit retained.
 /**
 彩云天气（Loon 版）：全天检查，少打扰
 原作者：Peng-YM
@@ -170,13 +170,14 @@ function classifyNetworkError(err) {
 function failureDetail(manual) {
   const f = $.failure;
   if (!f) return '失败类别：未知';
-  if (!manual) return '失败类别：' + f.label + ($.retried ? '（已自动重试1次）' : '');
+  if (!manual) return '失败类别：' + f.label + ($.minimalAlso400 ? '（最小请求也返回HTTP 400）' : $.retried ? '（已自动重试1次）' : '');
   const lines = ['失败类别：' + f.label];
   if (f.http !== undefined) lines.push('HTTP状态码：' + f.http);
   if (f.apiStatus) lines.push('接口status：' + f.apiStatus);
   if (f.errorCode) lines.push('接口error_code：' + f.errorCode);
   lines.push($.retried ? '已自动重试1次仍失败（重试计入本地预算尝试）。'
     : f.retryable ? '本次未重试。' : '该类别不自动重试。');
+  if ($.minimalAlso400) lines.push('已用最小请求（仅lang=zh_CN）降级重试，最小请求也返回HTTP 400非JSON，问题不在可选参数。');
   const advice = {
     network_timeout: '排查：检查Loon代理/直连规则是否放行api.caiyunapp.com，或换网络再试。',
     network_dns: '排查：检查DNS与Loon分流规则，或换网络再试。',
@@ -518,31 +519,46 @@ async function scheduler() {
 
 async function query() {
   const location = $.read("location") || {};
-  // Privacy: do not print coordinates.
-  const isNumeric = input => (typeof input === 'number' || typeof input === 'string' && input.trim() !== '') && Number.isFinite(Number(input));
-  if (!isNumeric(location.latitude) || !isNumeric(location.longitude)) {
+  // BoxJS values may carry pasted whitespace/newlines/quotes; strip them so
+  // they never reach the request URL (a stray quote/space can make a gateway
+  // answer plain-text 400 instead of the API's JSON error).
+  const clean = v => typeof v === 'string' ? v.replace(/[\s"']/g, '') : v;
+  const token = clean((($.read("token") || {}).caiyun) ?? '');
+  if (typeof token !== 'string' || !token) {
+    throw setFailure('auth', '认证失败（未填写彩云Token）', false);
+  }
+  // Privacy: do not print coordinates. Coordinates must be plain decimals.
+  const coord = v => {
+    const t = clean(typeof v === 'number' ? String(v) : v);
+    return typeof t === 'string' && /^-?\d+(\.\d+)?$/.test(t) ? String(Number(t)) : null;
+  };
+  const latitude = coord(location.latitude), longitude = coord(location.longitude);
+  if (latitude === null || longitude === null) {
     throw setFailure('location', '位置缺失或经纬度无效', false);
   }
-
-  if (Math.abs(Number(location.latitude)) > 90 || Math.abs(Number(location.longitude)) > 180) {
+  if (Math.abs(Number(latitude)) > 90 || Math.abs(Number(longitude)) > 180) {
     throw setFailure('location', '已保存经纬度超出有效范围', false);
   }
   if (!reserveAttempt()) return false;
   // query API
-  const url = `https://api.caiyunapp.com/v2.6/${$.read("token").caiyun}/${$.read("location").longitude
-    },${$.read("location").latitude
-    }/weather?lang=zh_CN&dailystart=0&hourlysteps=24&dailysteps=3&alert=true`;
+  const base = `https://api.caiyunapp.com/v2.6/${encodeURIComponent(token)}/${longitude},${latitude}/weather`;
+  const fullUrl = base + '?lang=zh_CN&dailystart=0&hourlysteps=24&dailysteps=3&alert=true';
+  // Minimal request drops every optional parameter; used once as a degraded
+  // diagnostic retry when the full request gets a non-JSON HTTP 400 (the API
+  // itself answers JSON errors, so plain-text 400 means a gateway rejected
+  // the request shape, not the token).
+  const minimalUrl = base + '?lang=zh_CN';
 
   $.queriedAt = Date.now();
   $.log("Query weather...");
 
-  const fetchOnce = () => $.http.get({
+  const fetchOnce = (url) => $.http.get({
     url,
     timeout: 12000,
     headers: {
-      "Cache-Control": "no-cache, no-store",
-      "Pragma": "no-cache",
-      "User-Agent": "ColorfulCloudsPro/5.0.10 (iPhone; iOS 14.0; Scale/3.00)",
+      "Cache-Control": "no-cache",
+      "Accept": "application/json",
+      "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
     },
   }).then((resp) => {
     let body;
@@ -562,20 +578,34 @@ async function query() {
   });
 
   // Network-class failures (timeout / connection / 5xx) retry once after a
-  // short pause; 4xx permission/quota and parse failures never retry.
-  let weather;
-  for (let attempt = 0; ; attempt++) {
-    try { weather = await fetchOnce(); break; }
+  // short pause. A non-JSON HTTP 400 retries once with the minimal request.
+  // JSON 4xx (auth/permission/quota) never retries. Every retry is a real
+  // API attempt and counts against the local budget.
+  let weather, url = fullUrl, networkRetried = false, degradedTried = false;
+  for (;;) {
+    try { weather = await fetchOnce(url); break; }
     catch (err) {
-      if (attempt === 0 && $.failure && $.failure.retryable) {
+      const f = $.failure || {};
+      if (!degradedTried && f.kind === 'parse' && f.http === 400) {
+        degradedTried = true;
+        $.retried = true;
+        countRetryAttempt();
+        url = minimalUrl;
+        await $.wait(800);
+        continue;
+      }
+      if (!networkRetried && f.retryable) {
+        networkRetried = true;
         $.retried = true;
         countRetryAttempt();
         await $.wait(800);
         continue;
       }
+      if (degradedTried && f.kind === 'parse' && f.http === 400) $.minimalAlso400 = true;
       throw err;
     }
   }
+  if (degradedTried) $.degradedRequest = true;
   $.weather = weather;
   if (!weather.result.realtime.status || weather.result.realtime.status === 'ok') $.write(JSON.stringify({streak:0}),'#caiyun_health_v1');
   // Partial responses retain existing capability diagnostics; do not add a second card.
@@ -769,7 +799,8 @@ function capabilitySummary(weather, now) {
       '结构异常（未知；数据不完整）' : '未开通/不可用（未知；分钟级为增值权限，自动降级小时级提醒）';
   return '能力摘要（本次响应，非购买凭证）\n实况：' + state(result.realtime, b => Number.isFinite(b.temperature) && typeof b.skycon === 'string' && !!mapSkycon(b.skycon)) +
     '\n逐小时：' + state(result.hourly, temperature) + '\n逐日：' + state(result.daily, daily) +
-    '\n分钟级：' + minutelyCap + '\n预警：' + alert;
+    '\n分钟级：' + minutelyCap + '\n预警：' + alert +
+    ($.degradedRequest ? '\n请求：完整参数请求被拒（HTTP 400非JSON），已降级为最小请求（仅lang=zh_CN）成功；本次无alert等可选参数数据。' : '');
 }
 function displayTemperature(value) { return String(Number(value.toFixed(1))); }
 function notificationFooter(weather, queriedAt, now) {

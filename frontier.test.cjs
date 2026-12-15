@@ -63,7 +63,7 @@ test('official code table covers white level and newly documented sand warning t
 test('HTTP failure pages and ambiguous 429 stay classified without token-invalid claims',async()=>{
  for(const code of [400,401,403,429,500]){
   const s=settings();const r=await weather(s,'<html>PRIVATE https://private.invalid/secret</html>',false,{now:sample('12:00').now,argument:'mode=base',statusCode:code,rawBody:true});
-  const h=JSON.parse(s.caiyun_health_v1);assert.doesNotMatch(h.kind,/认证/);assert.doesNotMatch(JSON.stringify(s),/PRIVATE|private.invalid/);assert.doesNotMatch(r.text,/PRIVATE|private.invalid/);assert.equal(r.requests.length,code===500?2:1); // 5xx retries once
+  const h=JSON.parse(s.caiyun_health_v1);assert.doesNotMatch(h.kind,/认证/);assert.doesNotMatch(JSON.stringify(s),/PRIVATE|private.invalid/);assert.doesNotMatch(r.text,/PRIVATE|private.invalid/);assert.equal(r.requests.length,code===500||code===400?2:1); // 5xx network retry; non-JSON 400 degraded minimal retry (frontier.6)
  }
 });
 test('official guidance strips schemes entities bidi markup and bounds multiple warning display',async()=>{
