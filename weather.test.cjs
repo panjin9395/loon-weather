@@ -78,7 +78,9 @@ test('explicit offset is independent of device timezone and timezone-less input 
  assert.match((await weather(settings(),b)).text,/数据更新时间：未知/);
 });
 test('weather requests explicitly bypass HTTP caches',async()=>{
- const r=await weather(settings());assert.equal(r.requests[0].headers['Cache-Control'],'no-cache, no-store');
- assert.equal(r.requests[0].headers.Pragma,'no-cache');
+ const r=await weather(settings());assert.equal(r.requests[0].headers['Cache-Control'],'no-cache');
+ assert.equal(r.requests[0].headers.Pragma,undefined);
+ assert.equal(r.requests[0].headers.Accept,'application/json');
+ assert.match(r.requests[0].headers['User-Agent'],/Mozilla\/5\.0 \(iPhone/);
 });
 module.exports={capture,request,settings,saved,NOW,weather,fixture};
