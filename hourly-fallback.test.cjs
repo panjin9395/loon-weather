@@ -77,7 +77,8 @@ test('first-ever wet sample does not alert; next-hour evidence is not duplicated
 test('fixed summary uses hourly line when minutely absent; capability wording is honest',async()=>{
  let b=body(17,[['CLOUDY',0],['CLOUDY',10],['LIGHT_RAIN',70]]);b.server_time=at('17:00')/1000;
  let r=await weather(settings(),b,false,{now:at('17:00'),argument:'scene=evening&preview=1'});
- assert.match(r.text,/小时级降雨估计：未来3小时最高降雨概率70%，19:00起有降雨风险/);
+ assert.match(r.text,/未来3小时最高降雨概率：70%；建议带伞，19:00起有降雨风险（逐小时预报估计；分钟级不可用）/);
+ assert.equal((r.text.match(/最高降雨概率/g)||[]).length,1);
  assert.match(r.text,/分钟级：未开通\/不可用（未知/);
  assert.doesNotMatch(r.text,/分钟级：结构异常/);
  b=body(17,dry,{status:'ok',precipitation_2h:Array(30).fill(0)});b.server_time=at('17:00')/1000;
@@ -89,6 +90,6 @@ test('preview does not consume hourly fallback state',async()=>{
  await base(s,'16:00',body(16,dry));
  const b=body(17,[['CLOUDY',10],['CLOUDY',20],['LIGHT_RAIN',70]]);b.server_time=at('17:00')/1000;
  const r=await weather(s,b,false,{now:at('17:00'),argument:'scene=evening&preview=1'});
- assert.match(r.text,/小时级降雨估计/);
+ assert.match(r.text,/逐小时预报估计；分钟级不可用/);
  assert.equal(ledger(s).hourlyRain.kind,'dry');
 });

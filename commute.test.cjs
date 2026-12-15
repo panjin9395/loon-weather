@@ -32,5 +32,5 @@ test('12:00 sends one fixed midday outing summary without warnings; manual does 
  const s=settings(),{b,now}=sample('12:00');
  const p=await weather(s,b,false,{now,argument:'scene=noon&preview=1'});assert.match(p.text,/预览/);
  let r=await base(s,'12:00',b);assert.equal(r.notices.length,1);assert.equal(r.notices[0][0],'☀️午间外出');assert.match(r.text,/未来3小时.*22\.3.*19\.9/);assert.match(r.text,/70%.*建议带伞/);assert.match(r.text,/降温.*添衣/);
- assert.equal((await base(s,'12:00',b)).notices.length,0);assert.equal(ledger(s).day.extra,1);
+ assert.equal((await base(s,'12:00',b)).notices.length,0);assert.equal(ledger(s).day.extra,0);assert.equal(ledger(s).day.preview,1);
 });

@@ -1,5 +1,5 @@
 #!name=彩云天气定位与手动测试
-#!desc=2026.10-frontier.3：官方预警补充发布地区/时间与安全原文节选；固定摘要含体感湿度UV，失败本机记录每日低频提示；全天24基础检查含夜间；07:30/12:00/17:00三次固定摘要，其他仅明显温变/预报转雨雪/分钟级降雨状态变化/官方预警更新（分钟级需彩云权限，无权限自动降级小时级降雨提醒）。每天最多3次共享机动。3km本地定位；Loon定时非实时监控。
+#!desc=2026.10-frontier.4：预警状态区分可用/当前无预警/未返回/缺权限/上游异常；固定摘要含一句话预报、降雨概率单行、体感湿度UV；全天24基础检查含夜间；07:30/12:00/17:00三次固定摘要，其他仅明显温变/预报转雨雪/分钟级降雨状态变化/官方预警更新（分钟级需彩云权限，无权限自动降级小时级降雨提醒）。机动每天最多3次，手动预览独立每日10次。3km本地定位；Loon定时非实时监控。
 #!author=local-config
 #!homepage=https://github.com/panjin9395/loon-weather
 
@@ -13,7 +13,7 @@ generic script-path=https://raw.githubusercontent.com/panjin9395/loon-weather/ma
 cron "0 0-6,8-23 * * *" script-path=https://raw.githubusercontent.com/panjin9395/loon-weather/main/caiyun-weather-v2.js, argument="mode=base", timeout=60, tag=彩云天气全天整点检查
 cron "30 7 * * *" script-path=https://raw.githubusercontent.com/panjin9395/loon-weather/main/caiyun-weather-v2.js, argument="mode=base", timeout=60, tag=彩云天气早间基础摘要
 
-# 仅上次有效降雨/预警仍在检查窗口才请求；与手动共用每日最多3次机动。
+# 仅上次有效降雨/预警仍在检查窗口才请求；每日最多3次机动，手动预览另有独立每日10次本地额度。
 cron "15,45 7-20 * * *" script-path=https://raw.githubusercontent.com/panjin9395/loon-weather/main/caiyun-weather-v2.js, argument="mode=extra", timeout=60, tag=彩云天气条件机动检查
 
 [MITM]
