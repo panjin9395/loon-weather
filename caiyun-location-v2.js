@@ -85,6 +85,8 @@
       const budget=load('caiyun_budget_v1');
       delete budget.condition;
       delete budget.forecastWet;
+      delete budget.minutely;
+      delete budget.hourlyRain;
       delete budget.changeCooldown;
       budget.hazardUntil=0;
       const cleared=JSON.stringify(budget);

@@ -1,44 +1,19 @@
-// Release 2026.10-frontier.1. Based on Peng-YM caiyun.js; author credit retained.
+// Release 2026.10-frontier.3. Based on Peng-YM caiyun.js; author credit retained.
 /**
-彩云天气 v0.1 alpha
-@author: Peng-YM
-更新地址：https://raw.githubusercontent.com/Peng-YM/QuanX/master/Tasks/caiyun.js
- *
+彩云天气（Loon 版）：全天检查，少打扰
+原作者：Peng-YM
+来源：https://raw.githubusercontent.com/Peng-YM/QuanX/master/Tasks/caiyun.js
+本仓库：https://github.com/panjin9395/loon-weather
+
 功能：
-√ 自动定位
-√ 异常天气预警
-√ 实时天气预报
+√ 苹果天气请求自动定位（3km 锚点，见 caiyun-location-v2.js）
+√ 固定 07:30 / 12:00 / 17:00 三次通勤摘要，其余时段仅异常提醒
+√ 可信观测/预报温变、预报转雨雪、官方预警（独立去重）
+√ 分钟级降雨状态变化提醒（需彩云 minutely 权限；无权限自动降级为小时级降雨提醒）
+√ 本地预算/额度估算与低噪失败提示；Token 仅存本机 BoxJS
 
-TODO:
-- 降雨提醒
-- 通勤外出参考（不推送睡前明日摘要）
-
-配置：
-1️⃣ 配置自动定位
-根据平台添加如下配置
-(1). Quantumult X
-[MITM]
-hostname=weather-data.apple.com, api.weather.com
-[rewrite_local]
-https:\/\/((weather-data\.apple)|(api.weather))\.com url script-request-header https://raw.githubusercontent.com/Peng-YM/QuanX/master/Tasks/caiyun.js
-
-(2). Loon
-[MITM]
-hostname=weather-data.apple.com, api.weather.com
-[Script]
-http-request https:\/\/((weather-data\.apple)|(api.weather))\.com script-path=https://raw.githubusercontent.com/Peng-YM/QuanX/master/Tasks/caiyun.js, require-body=false
-
-(3). Surge
-[MITM]
-hostname=weather-data.apple.com, api.weather.com
-[Script]
-type=http-request, pattern=https:\/\/((weather-data\.apple)|(api.weather))\.com, script-path=https://raw.githubusercontent.com/Peng-YM/QuanX/master/Tasks/caiyun.js, require-body=false
-2️⃣ 打开手机设置 > 隐私 > 定位服务
-(1) 打开定位服务
-(2) 选择天气，设置永远允许天气访问位置信息，并允许使用精确位置。
-此时，打开系统天气应用，会提示获取位置成功，如果没有提示，请确认1️⃣是否配置正确。
-3️⃣ 配置cron任务如：10 8-22/2 * * *
-4️⃣ 打开box.js设置彩云令牌(不是链接！！！）即可。
+配置：通过 CaiyunWeather.plugin 安装（cron、MITM 均在插件内定义），
+在 BoxJS 中填写彩云个人令牌（不是链接）。详细说明见 README.md。
 */
 
 /********************** SCRIPT START *********************************/
@@ -207,6 +182,83 @@ function trustedSnapshot() {
     !Number.isFinite(w.server_time) || Math.abs(now-w.server_time*1000)>3600000) return null;
   return {at:now,observed,temperature:r.temperature,rain:typeof r.skycon === 'string' && /RAIN|SNOW/.test(r.skycon)};
 }
+// Minutely precipitation (enterprise-gated in the combined response; absent
+// block means unknown, never "no rain"). Intensity uses the default radar
+// scale where >0.03 is light rain (see mapPrecipitation). A wet episode needs
+// 3 wet minutes in a 5-minute window so single-minute spikes stay silent.
+function minutelyState(weather, now) {
+  const m = weather && weather.result ? weather.result.minutely : null;
+  if (!m || m.status !== 'ok' || !Array.isArray(m.precipitation_2h)) return null;
+  const rows = m.precipitation_2h;
+  if (rows.length < 60 || rows.length > 120) return null;
+  if (!rows.every(x => Number.isFinite(x) && x >= 0 && x <= 5)) return null;
+  if (!Number.isFinite(weather.server_time) || now - weather.server_time * 1000 > 3600000 || weather.server_time * 1000 - now > 300000) return null;
+  const wet = rows.map(x => x > 0.03);
+  const episodeAt = from => {
+    for (let i = from; i + 5 <= wet.length; i++) {
+      if (wet[i] && wet.slice(i, i + 5).filter(Boolean).length >= 3) return i;
+    }
+    return null;
+  };
+  const probability = Array.isArray(m.probability) && m.probability.length >= 1 && m.probability.length <= 4 &&
+    m.probability.every(x => Number.isFinite(x) && x >= 0 && x <= 1)
+    ? Math.round(Math.max(...m.probability) * 100) : null;
+  if (episodeAt(0) === 0) {
+    // Raining now; a stop needs 10 consecutive dry minutes.
+    let stopIn = null;
+    for (let i = 1; i + 10 <= wet.length; i++) {
+      if (!wet.slice(i, i + 10).some(Boolean)) { stopIn = i; break; }
+    }
+    return {kind:'raining', startIn:0, stopIn, probability};
+  }
+  const startIn = episodeAt(1);
+  if (startIn === null) return {kind:'dry', startIn:null, stopIn:null, probability};
+  return {kind:'rain-soon', startIn, stopIn:null, probability};
+}
+function minutelySummary(weather, now) {
+  const s = minutelyState(weather, now);
+  if (!s) return '';
+  if (s.kind === 'dry') return '分钟级预报：未来两小时无雨';
+  if (s.kind === 'rain-soon') return '分钟级预报：约' + s.startIn + '分钟后开始下雨';
+  return s.stopIn === null ? '分钟级预报：正在下雨，未来两小时内未见停歇'
+    : '分钟级预报：正在下雨，预计约' + s.stopIn + '分钟后停';
+}
+// Hourly rain fallback for accounts without minutely permission: same 3h
+// window and evidence rules as the forecast wet check (trusted timestamps,
+// probability 0-100, known skycon). Unknown rows never count as dry or 0%.
+function hourlyRainState(weather, now) {
+  const h = weather && weather.result ? weather.result.hourly : null;
+  if (!h || h.status !== 'ok') return null;
+  if (!Number.isFinite(weather.server_time) || now - weather.server_time * 1000 > 3600000 || weather.server_time * 1000 - now > 300000) return null;
+  const rows = new Map();
+  const collect = (list, apply) => {
+    if (!Array.isArray(list)) return;
+    for (const x of list) {
+      if (!x || typeof x.datetime !== 'string' || !/T.*(?:Z|[+-]\d{2}:?\d{2})$/.test(x.datetime)) continue;
+      const at = Date.parse(x.datetime);
+      if (!Number.isFinite(at) || at < now || at >= now + 3 * 3600000) continue;
+      if (!rows.has(at)) rows.set(at, {at, kind:null, probability:null});
+      apply(rows.get(at), x);
+    }
+  };
+  collect(h.skycon, (row, x) => { if (mapSkycon(x.value)) row.kind = /SNOW/.test(x.value) ? 'snow' : /RAIN/.test(x.value) ? 'rain' : 'dry'; });
+  collect(h.precipitation, (row, x) => { if (Number.isFinite(x.probability) && x.probability >= 0 && x.probability <= 100) row.probability = x.probability; });
+  const valid = [...rows.values()].filter(r => r.kind !== null || r.probability !== null).sort((a, b) => a.at - b.at);
+  if (!valid.length) return null;
+  const probs = valid.filter(r => r.probability !== null).map(r => r.probability);
+  const maxProb = probs.length ? Math.max(...probs) : null;
+  const wet = valid.filter(r => r.kind === 'rain' || r.kind === 'snow' || r.probability !== null && r.probability >= 60);
+  if (!wet.length) return {kind:'dry', wetKind:null, maxProb, firstWetAt:null};
+  return {kind:'wet', wetKind:wet.some(r => r.kind === 'snow') ? 'snow' : 'rain', maxProb, firstWetAt:wet[0].at};
+}
+function hourlyRainSummary(weather, now) {
+  const s = hourlyRainState(weather, now);
+  if (!s) return '';
+  if (s.kind === 'dry') return '小时级降雨估计：未来3小时' + (s.maxProb === null ? '逐小时预报无雨雪' : '最高降雨概率' + s.maxProb + '%') + '（逐小时预报；分钟级不可用）';
+  const at = new Date(s.firstWetAt + 28800000).toISOString().slice(11, 16);
+  return '小时级降雨估计：未来3小时' + (s.maxProb === null ? '' : '最高降雨概率' + s.maxProb + '%，') +
+    at + '起有' + (s.wetKind === 'snow' ? '降雪' : '降雨') + '风险，出门带伞（逐小时预报；分钟级不可用）';
+}
 function rememberConditions(silent) {
   const state=budgetState(), now=Date.now(), snap=trustedSnapshot();
   const warnings=Number.isFinite($.weather.server_time) && Math.abs(now-$.weather.server_time*1000)<=3600000 ? activeWarnings(now) : null;
@@ -237,6 +289,7 @@ function rememberConditions(silent) {
       }
     }
   }
+  const minute = minutelyState($.weather, now);
   const skies=future(h.skycon).map(x=>({at:Date.parse(x.datetime),kind:mapSkycon(x.value) ? /SNOW/.test(x.value)?'snow':/RAIN/.test(x.value)?'rain':'dry' : 'unknown'}));
   const probs=future(h.precipitation).filter(x=>Number.isFinite(x.probability) && x.probability>=0 && x.probability<=100);
   const nextSky=skies.find(x=>x.at>now), currentSky=skies.find(x=>x.at===now);
@@ -258,6 +311,54 @@ function rememberConditions(silent) {
     }
   }
   state.forecastWet={at:now,kind:wet,probability};
+  // Hourly rain fallback: only when minutely is unavailable, and only on an
+  // evidenced change the next-hour check above did not already cover (rain
+  // risk starting in hour 2-3, or probability crossing 60% over the window).
+  // Shares the forecast-rain/snow cooldown so the two never double-alert.
+  // State is recorded even while minutely works, so a later minutely outage
+  // does not re-alert an already-known wet spell.
+  const hourlyRain = hourlyRainState($.weather, now);
+  if (hourlyRain) {
+    const prevH = state.hourlyRain, prevHRecent = prevH && now > prevH.at && now - prevH.at <= 2 * 3600000;
+    if (!minute && hourlyRain.kind === 'wet') {
+      forecastHazard = true;
+      const crossed = prevHRecent && (prevH.kind === 'dry' ||
+        prevH.maxProb !== null && prevH.maxProb < 60 && hourlyRain.maxProb !== null && hourlyRain.maxProb >= 60);
+      const hourlyKind = hourlyRain.wetKind === 'snow' ? 'forecast-snow' : 'forecast-rain';
+      if (crossed && !evidence && !(state.changeCooldown[hourlyKind] > now - 3 * 3600000)) {
+        const at = new Date(hourlyRain.firstWetAt + 28800000).toISOString().slice(11, 16);
+        notices.push('小时级降雨提醒：未来3小时' + (hourlyRain.maxProb === null ? '' : '降雨概率升至' + hourlyRain.maxProb + '%，') +
+          at + '起有' + (hourlyRain.wetKind === 'snow' ? '降雪' : '降雨') + '风险，出门带伞（逐小时预报估计；分钟级不可用，非实时监测）');
+        state.changeCooldown[hourlyKind] = now;
+      }
+    }
+    state.hourlyRain = {at:now, kind:hourlyRain.kind, maxProb:hourlyRain.maxProb};
+  }
+  // Minutely rain transitions: only evidenced changes alert, 3h cooldown per
+  // direction like other change kinds. Unknown data neither alerts nor
+  // overwrites the last known state.
+  if (minute) {
+    const prev = state.minutely, prevRecent = prev && now > prev.at && now - prev.at <= 2 * 3600000;
+    const cooled = kind => state.changeCooldown[kind] > now - 3 * 3600000;
+    if (minute.kind !== 'dry' && (minute.kind === 'raining' || minute.startIn <= 60)) forecastHazard = true;
+    if (prevRecent && prev.kind === 'dry' && minute.kind === 'rain-soon' && minute.startIn <= 60 && !cooled('minutely-rain-start')) {
+      notices.push('分钟级降雨提醒：约' + minute.startIn + '分钟后开始下雨（分钟级预报；非实时观测）');
+      state.changeCooldown['minutely-rain-start'] = now;
+    } else if (prevRecent && prev.kind === 'dry' && minute.kind === 'raining' && !cooled('minutely-rain-start')) {
+      notices.push('分钟级降雨提醒：已开始下雨' + (minute.stopIn === null ? '，未来两小时内未见停歇' : '，预计约' + minute.stopIn + '分钟后停') + '（分钟级预报）');
+      state.changeCooldown['minutely-rain-start'] = now;
+    } else if (prevRecent && prev.kind === 'raining' && minute.kind === 'dry' && !cooled('minutely-rain-stop')) {
+      notices.push('分钟级降雨提醒：雨已停，未来两小时无雨（分钟级预报）');
+      state.changeCooldown['minutely-rain-stop'] = now;
+    } else if (prevRecent && prev.kind === 'raining' && minute.kind === 'raining' &&
+        minute.stopIn !== null && minute.stopIn <= 60 && !prev.stopAlerted && !cooled('minutely-rain-stop')) {
+      notices.push('分钟级降雨提醒：雨预计约' + minute.stopIn + '分钟后停（分钟级预报）');
+      state.changeCooldown['minutely-rain-stop'] = now;
+      minute.stopAlerted = true;
+    }
+    if (prevRecent && prev.stopAlerted && minute.kind === 'raining') minute.stopAlerted = true;
+    state.minutely = {at:now, kind:minute.kind, stopIn:minute.stopIn, stopAlerted:!!minute.stopAlerted};
+  }
   $.changeText=notices.join('\n');
   const change=notices.length>0;
   if (snap) state.condition=snap;
@@ -534,8 +635,16 @@ function capabilitySummary(weather, now) {
     if (result.alert.content.length === 0) alert = '当前无有效预警（本次API，不保证当地无预警）';
     else if (!warnings.length) alert = '结构异常（未知；记录未通过有效性校验）';
   }
+  // Minutely is enterprise-gated: an absent block means not entitled, not a
+  // malformed response. Only a present-but-invalid array is structural.
+  const minutelyBlock = result.minutely;
+  const minutelyCap = denied(weather) || denied(minutelyBlock) ? '缺权限（未知）' :
+    minutelyState(weather, now) ? '可用' :
+    minutelyBlock && minutelyBlock.status === 'ok' && Array.isArray(minutelyBlock.precipitation_2h) ?
+      '结构异常（未知；数据不完整）' : '未开通/不可用（未知；分钟级为增值权限，自动降级小时级提醒）';
   return '能力摘要（本次响应，非购买凭证）\n实况：' + state(result.realtime, b => Number.isFinite(b.temperature) && typeof b.skycon === 'string' && !!mapSkycon(b.skycon)) +
-    '\n逐小时：' + state(result.hourly, temperature) + '\n逐日：' + state(result.daily, daily) + '\n预警：' + alert;
+    '\n逐小时：' + state(result.hourly, temperature) + '\n逐日：' + state(result.daily, daily) +
+    '\n分钟级：' + minutelyCap + '\n预警：' + alert;
 }
 function displayTemperature(value) { return String(Number(value.toFixed(1))); }
 function notificationFooter(weather, queriedAt, now) {
@@ -600,7 +709,7 @@ function sceneWeather(scene, manual = false, changed = false, silent = false) {
   const warnings = stale ? null : activeWarnings(now), alert = warningSummary(warnings, preview);
   const footer = preview ? weatherTimes($.weather, $.queriedAt, now) : notificationFooter($.weather, $.queriedAt, now);
   if (silent && !preview) {
-    if (alert.fresh.length || changed) $.notify('⚠️通勤天气提醒', alert.fresh.length ? '官方预警更新 · 留意通勤安全' : ($.changeText || '').includes('预报变天提醒') ? '预报变天提醒 · 非实时监测' : '可信天气明显变化 · 通勤参考', `${alert.text}\n${changed ? $.changeText + '\n生活建议，非官方预警。\n' : ''}\n${footer}`);
+    if (alert.fresh.length || changed) $.notify('⚠️通勤天气提醒', alert.fresh.length ? '官方预警更新 · 留意通勤安全' : ($.changeText || '').includes('分钟级降雨提醒') ? '分钟级降雨提醒 · 非实时监测' : ($.changeText || '').includes('小时级降雨提醒') ? '小时级降雨提醒 · 非实时监测' : ($.changeText || '').includes('预报变天提醒') ? '预报变天提醒 · 非实时监测' : '可信天气明显变化 · 通勤参考', `${alert.text}\n${changed ? $.changeText + '\n生活建议，非官方预警。\n' : ''}\n${footer}`);
     return;
   }
   const today = shanghaiDate(now);
@@ -628,7 +737,8 @@ function sceneWeather(scene, manual = false, changed = false, silent = false) {
   if (scene === 'morning' || scene === 'evening' || scene === 'noon') {
     const change = temperatures.length > 1 ? `未来3小时：${displayTemperature(temperatures[0].value)} → ${displayTemperature(temperatures[temperatures.length-1].value)}°C（${trend}；已提供时段）` : '未来3小时温度趋势不可用（缺数据或权限）';
     const details = !stale ? commuteDetails($.weather, p !== null && p >= (rainThreshold > 0 && rainThreshold <= 100 ? rainThreshold : 40)) : '';
-    body = `${scene === 'morning' ? range + '\n' : ''}${change}\n${rain}\n${trend === '降温' ? '降温，酌情添衣' : temperatures.length > 1 ? '按体感调整衣着' : '温度趋势不足，无法据此判断添衣'}${details ? '\n' + details : ''}\n\n${hourlyText}`;
+    const minuteLine = !stale ? minutelySummary($.weather, now) || hourlyRainSummary($.weather, now) : '';
+    body = `${scene === 'morning' ? range + '\n' : ''}${change}\n${rain}${minuteLine ? '\n' + minuteLine : ''}\n${trend === '降温' ? '降温，酌情添衣' : temperatures.length > 1 ? '按体感调整衣着' : '温度趋势不足，无法据此判断添衣'}${details ? '\n' + details : ''}\n\n${hourlyText}`;
     body += '\n' + comfortSummary($.weather);
   }
   if (scene === 'night') {
