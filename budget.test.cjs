@@ -58,10 +58,10 @@ test('extra trigger is quiet without valid recent hazard, bounded with hazard an
  assert.equal((await weather(s,b,false,{now:at('23:15'),argument:'mode=extra'})).requests.length,0);
  assert.equal(ledger(s).day.extra,3);
 });
-test('failed base attempts are counted once, persist slot and silent failures never notify',async()=>{
- const s=settings();let r=await base(s,'08:00',fixture(),'PRIVATE_TOKEN_COORD');assert.equal(r.requests.length,1);assert.equal(r.notices.length,0);
- r=await base(s,'08:00');assert.equal(r.requests.length,0);assert.equal(ledger(s).day.used,1);
- await weather(s,fixture(),'PRIVATE_TOKEN_COORD',{now:at('08:31')});assert.equal(ledger(s).day.used,1);assert.equal(ledger(s).day.preview,1);
+test('failed base attempts are counted with network retry, persist slot and silent failures never notify',async()=>{
+ const s=settings();let r=await base(s,'08:00',fixture(),'PRIVATE_TOKEN_COORD');assert.equal(r.requests.length,2);assert.equal(r.notices.length,0); // network retry once
+ r=await base(s,'08:00');assert.equal(r.requests.length,0);assert.equal(ledger(s).day.used,2);
+ await weather(s,fixture(),'PRIVATE_TOKEN_COORD',{now:at('08:31')});assert.equal(ledger(s).day.used,2);assert.equal(ledger(s).day.preview,2);
  r=await weather(s,fixture(),false,{now:at('07:30'),argument:'scene=morning'});assert.equal(r.requests.length,1);
  assert.equal((await base(s,'07:30')).requests.length,0);
 });
@@ -76,7 +76,7 @@ test('silent trusted significant temperature change notifies once, untrusted dat
 test('failed persistence blocks request; extra triggers dedupe and manual never consumes formal warnings',async()=>{
  const s=settings();assert.equal((await weather(s,fixture(),false,{argument:'mode=base',now:at('07:30'),failBudgetWrite:true})).requests.length,0);
  s.caiyun_budget_v1=JSON.stringify({day:{date:'2026-10-18',used:0,extra:0,slots:{}},hazardUntil:at('12:00')});
- let r=await weather(s,fixture(),'PRIVATE',{argument:'mode=extra',now:at('10:15')});assert.equal(r.requests.length,1);
+ let r=await weather(s,fixture(),'PRIVATE',{argument:'mode=extra',now:at('10:15')});assert.equal(r.requests.length,2); // network failure retries once (frontier.5)
  s.caiyun_budget_v1=JSON.stringify({...ledger(s),hazardUntil:at('12:00')});
  assert.equal((await weather(s,fixture(),false,{argument:'mode=extra',now:at('10:15')})).requests.length,0);
 });
@@ -99,7 +99,7 @@ test('manual exhausted cap never starves scenes, missing config does not annual 
  s.caiyun_budget_v1=JSON.stringify({...ledger(s),day:{date:'2026-10-18',used:27,extra:3,slots:{}}});
  assert.equal((await base(s,'17:00')).requests.length,0);assert.equal((await weather(s,fixture())).requests.length,1);assert.equal(ledger(s).day.preview,1);
 });
-test('release version is present in script and plugin',()=>{const v=fs.readFileSync('VERSION','utf8').trim();assert.equal(v,'2026.10-frontier.4');assert.ok(fs.readFileSync('caiyun-weather-v2.js','utf8').includes(v));assert.ok(fs.readFileSync('CaiyunWeather.plugin','utf8').includes(v));});
+test('release version is present in script and plugin',()=>{const v=fs.readFileSync('VERSION','utf8').trim();assert.equal(v,'2026.10-frontier.5');assert.ok(fs.readFileSync('caiyun-weather-v2.js','utf8').includes(v));assert.ok(fs.readFileSync('CaiyunWeather.plugin','utf8').includes(v));});
 test('preview still works after formal budget is exhausted when no quota configured',async()=>{
  const s=settings();s.caiyun_budget_v1=JSON.stringify({attempts:27,day:{date:'2026-10-18',used:27,extra:3,preview:0,slots:{}}});
  const r=await weather(s,fixture(),false,{now:at('21:00')});

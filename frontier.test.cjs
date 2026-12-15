@@ -24,7 +24,7 @@ test('failure streak is local private fixed-slot only daily throttled and resets
  assert.equal((await base(s,'20:00',undefined,'PRIVATE')).notices.length,0);
 });
 test('provider failures classify explicit auth quota permission and ambiguous throttling without raw payload',async()=>{
- for(const [error,label,code] of [['token is invalid','认证',400],['Token disabled','认证',403],['quota exhausted','额度',429],['Rate limit exceeded','限流',429],['IP not allowed','权限',403],['unknown PRIVATE_URL','未知',400]]){
+ for(const [error,label,code] of [['token is invalid','认证',400],['Token disabled','认证',403],['quota exhausted','额度',429],['Rate limit exceeded','限流',429],['IP not allowed','权限',403],['unknown PRIVATE_URL','HTTP错误',400]]){
   const s=settings(), b={status:'failed',error};
   const now=sample('12:00').now;
   const r=await weather(s,b,false,{now,argument:'mode=base',statusCode:code});
@@ -63,7 +63,7 @@ test('official code table covers white level and newly documented sand warning t
 test('HTTP failure pages and ambiguous 429 stay classified without token-invalid claims',async()=>{
  for(const code of [400,401,403,429,500]){
   const s=settings();const r=await weather(s,'<html>PRIVATE https://private.invalid/secret</html>',false,{now:sample('12:00').now,argument:'mode=base',statusCode:code,rawBody:true});
-  const h=JSON.parse(s.caiyun_health_v1);assert.doesNotMatch(h.kind,/认证/);assert.doesNotMatch(JSON.stringify(s),/PRIVATE|private.invalid/);assert.doesNotMatch(r.text,/PRIVATE|private.invalid/);assert.equal(r.requests.length,1);
+  const h=JSON.parse(s.caiyun_health_v1);assert.doesNotMatch(h.kind,/认证/);assert.doesNotMatch(JSON.stringify(s),/PRIVATE|private.invalid/);assert.doesNotMatch(r.text,/PRIVATE|private.invalid/);assert.equal(r.requests.length,code===500?2:1); // 5xx retries once
  }
 });
 test('official guidance strips schemes entities bidi markup and bounds multiple warning display',async()=>{
